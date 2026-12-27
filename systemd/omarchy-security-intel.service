@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh the security watcher's threat-intelligence feeds
+Documentation=file:%h/.local/bin/omarchy-security-watch
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-security-watch --refresh-intel
+Nice=10
+IOSchedulingClass=idle

@@ -1,0 +1,25 @@
+# Paths watched by omarchy-security-integrity, one per line. ~ is expanded,
+# directories are walked three levels deep, unreadable files are compared by
+# metadata only. Delete this file to fall back to the built-in list.
+/etc/passwd
+/etc/shadow
+/etc/group
+/etc/gshadow
+/etc/sudoers
+/etc/sudoers.d
+/etc/ssh
+/etc/pam.d
+/etc/cron.d
+/etc/cron.daily
+/etc/cron.hourly
+/etc/crontab
+/etc/ld.so.preload
+/etc/systemd/system
+/etc/modprobe.d
+/etc/ufw
+~/.ssh
+~/.bashrc
+~/.profile
+~/.config/autostart
+/usr/local/bin
+/usr/local/sbin

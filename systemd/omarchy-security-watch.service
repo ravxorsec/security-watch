@@ -1,0 +1,15 @@
+[Unit]
+Description=Watch the journal for suspicious activity and alert
+Documentation=file:%h/.local/bin/omarchy-security-watch
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/omarchy-security-watch
+Restart=on-failure
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=default.target

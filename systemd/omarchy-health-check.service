@@ -1,0 +1,6 @@
+[Unit]
+Description=Weekly host health check (units, storage, SMART, updates, Hermes)
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-health-check

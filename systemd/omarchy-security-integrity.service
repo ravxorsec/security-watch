@@ -1,0 +1,10 @@
+[Unit]
+Description=Check watched system files against the integrity baseline
+Documentation=file:%h/.local/bin/omarchy-security-integrity
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-security-integrity --quiet
+Nice=10
+IOSchedulingClass=idle

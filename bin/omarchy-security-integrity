@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# omarchy-security-integrity - watch the files that attackers and persistence
+# mechanisms touch, and alert through omarchy-security-watch when one changes.
+#
+# Snapshots metadata (mode, owner, size, mtime) plus a SHA-256 for every file
+# the user can read, under the paths in ~/.config/omarchy-security/integrity.paths,
+# and the setuid/setgid binaries on the system. The first run creates the
+# baseline; later runs report additions, removals and changes.
+#
+#   omarchy-security-integrity            check against the baseline
+#   omarchy-security-integrity --baseline rewrite the baseline
+#   omarchy-security-integrity --quiet    no stdout unless something changed
+#
+# Run from omarchy-security-integrity.timer. No root needed: files it cannot
+# read still have their metadata compared.
+set -uo pipefail
+umask 077
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-security"
+PATHS_FILE="$CONFIG_DIR/integrity.paths"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-security"
+INTEGRITY_DIR="$STATE_DIR/integrity"
+BASELINE="$INTEGRITY_DIR/baseline.tsv"
+WATCHER="$HOME/.local/bin/omarchy-security-watch"
+RULE=file-integrity
+ATTACK=T1565.001
+MAX_ALERTS=6
+
+QUIET=0
+MODE=check
+case ${1:-} in
+--baseline) MODE=baseline ;;
+--quiet) QUIET=1 ;;
+esac
+
+mkdir -p "$INTEGRITY_DIR" || exit 1
+
+default_paths() {
+  cat <<'EOF'
+/etc/passwd
+/etc/shadow
+/etc/group
+/etc/gshadow
+/etc/sudoers
+/etc/sudoers.d
+/etc/ssh
+/etc/pam.d
+/etc/cron.d
+/etc/cron.daily
+/etc/cron.hourly
+/etc/crontab
+/etc/ld.so.preload
+/etc/systemd/system
+/etc/modprobe.d
+/etc/ufw
+~/.ssh
+~/.bashrc
+~/.profile
+~/.config/autostart
+/usr/local/bin
+/usr/local/sbin
+EOF
+}
+
+# One line per path: path, kind, mode, owner, group, size, mtime, sha256.
+snapshot() {
+  local paths p f mode user group size mtime sum
+  paths=$(default_paths)
+  [[ -r $PATHS_FILE ]] && paths=$(grep -vE '^[[:space:]]*(#|$)' "$PATHS_FILE")
+
+  while IFS= read -r p; do
+    p="${p/#\~/$HOME}"
+    [[ -e $p ]] || continue
+    find "$p" -maxdepth 3 ! -type d -printf '%p\t%m\t%u\t%g\t%s\t%T@\n' 2>/dev/null |
+      while IFS=$'\t' read -r f mode user group size mtime; do
+        sum=-
+        [[ -f $f && -r $f ]] && sum=$(sha256sum -- "$f" 2>/dev/null | cut -d' ' -f1)
+        printf '%s\tfile\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+          "$f" "$mode" "$user" "$group" "$size" "$mtime" "${sum:--}"
+      done
+  done <<<"$paths"
+
+  # A new setuid/setgid binary is a classic privilege-escalation backdoor.
+  find /usr/bin /usr/sbin /usr/local/bin /usr/local/sbin /opt -xdev -type f \
+    \( -perm -4000 -o -perm -2000 \) -printf '%p\tsetuid\t-\t-\t-\t-\t-\t-\n' 2>/dev/null
+}
+
+alert() {
+  local message=$1
+  [[ -x $WATCHER ]] || return 0
+  "$WATCHER" --alert "$RULE" alert "$ATTACK" "System file changed" "$message" >/dev/null 2>&1 || true
+}
+
+current=$(mktemp) || exit 1
+changes=$(mktemp) || exit 1
+trap 'rm -f "$current" "$changes"' EXIT
+
+snapshot | sort -u >"$current"
+
+if [[ $MODE == baseline || ! -s $BASELINE ]]; then
+  mv "$current" "$BASELINE"
+  date +%s >"$INTEGRITY_DIR/last-check"
+  echo "Integrity baseline written: $(wc -l <"$BASELINE") entries."
+  exit 0
+fi
+
+date +%s >"$INTEGRITY_DIR/last-check"
+
+# Compare by path: the baseline is keyed on field 1, and a line that differs in
+# any other field is a change.
+awk -F'\t' '
+  NR == FNR { old[$1] = $0; next }
+  { new[$1] = $0 }
+  END {
+    for (p in new) {
+      if (!(p in old)) print "added\t" p
+      else if (old[p] != new[p]) print "changed\t" p
+    }
+    for (p in old) if (!(p in new)) print "removed\t" p
+  }' "$BASELINE" "$current" | sort >"$changes"
+
+total=$(wc -l <"$changes")
+
+if ((total == 0)); then
+  ((QUIET)) || echo "Integrity check: no changes."
+  exit 0
+fi
+
+n=0
+while IFS=$'\t' read -r kind path; do
+  [[ -z $kind ]] && continue
+  n=$((n + 1))
+  if ((n <= MAX_ALERTS)); then
+    alert "$kind: $path"
+    echo "$kind: $path"
+  fi
+done <"$changes"
+
+if ((n > MAX_ALERTS)); then
+  alert "$((n - MAX_ALERTS)) further file changes; run omarchy-security-integrity for the full list"
+  echo "... and $((n - MAX_ALERTS)) more"
+fi

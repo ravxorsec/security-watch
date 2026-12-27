@@ -1,0 +1,524 @@
+#!/usr/bin/env bash
+# omarchy-security - one place to see and drive the security system.
+#
+#   omarchy-security                 status, then an interactive menu on a TTY
+#   omarchy-security status [--json] status only
+#   omarchy-security scan            replay this boot's journal through the rules
+#   omarchy-security intel           refresh the threat feeds now
+#   omarchy-security files           run the file-integrity check now
+#   omarchy-security bans            fail2ban status and banned addresses
+#   omarchy-security firewall        UFW rules and state
+#   omarchy-security report          every recorded alert, oldest first
+#   omarchy-security clear           forget the recorded alerts
+#   omarchy-security toggle          start or stop the watcher service
+#   omarchy-security snooze [min]    pause notifications (default 60, or off)
+#   omarchy-security summary         alert counts by ATT&CK technique (7 days)
+#   omarchy-security ip <address>    threat-intel verdict for one address
+#   omarchy-security panel           open the bar's security panel
+set -uo pipefail
+# Alert history can quote command lines; keep exports and state private.
+umask 077
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-security"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-security"
+INTEL_CONF="$CONFIG_DIR/intel.conf"
+SETTINGS_FILE="$CONFIG_DIR/settings.conf"
+
+# Defaults; settings.conf overrides them (the watcher validates the same keys).
+ALERT_WINDOW_HOURS=24
+MAX_LOG_LINES=500
+KEEP_ALERTS=20
+COOLDOWN_ALERT=45
+COOLDOWN_OTHER=300
+SNOOZE_MINUTES=60
+ABUSE_THRESHOLD=50
+NOTIFY_MIN_SEVERITY=info
+INTEL_ENABLED=1
+# shellcheck disable=SC1090
+[[ -r $INTEL_CONF ]] && . "$INTEL_CONF"
+# shellcheck disable=SC1090
+[[ -r $SETTINGS_FILE ]] && . "$SETTINGS_FILE"
+
+SETTING_KEYS=(ALERT_WINDOW_HOURS MAX_LOG_LINES KEEP_ALERTS COOLDOWN_ALERT COOLDOWN_OTHER SNOOZE_MINUTES ABUSE_THRESHOLD NOTIFY_MIN_SEVERITY INTEL_ENABLED)
+SETTING_DESCS=(
+  "hours the panel counts alerts for"
+  "alert rows kept on disk"
+  "alerts listed in the bar panel"
+  "seconds before the same alert rule may fire again"
+  "seconds before a lower-severity rule may fire again"
+  "default snooze length in minutes"
+  "AbuseIPDB confidence score that counts as known-bad"
+  "lowest severity that raises a notification: info, warn, alert"
+  "1 or 0: threat-feed and AbuseIPDB lookups"
+)
+STATE_FILE="$STATE_DIR/state.json"
+ALERT_LOG="$STATE_DIR/alerts.tsv"
+INTEL_DIR="$STATE_DIR/intel"
+INTEGRITY_DIR="$STATE_DIR/integrity"
+LAST_CHECK="$INTEGRITY_DIR/last-check"
+SNOOZE_FILE="$STATE_DIR/snooze-until"
+
+WATCHER="$HOME/.local/bin/omarchy-security-watch"
+INTEGRITY="$HOME/.local/bin/omarchy-security-integrity"
+SERVICE=omarchy-security-watch.service
+
+bold() { [[ -t 1 ]] && tput bold 2>/dev/null; }
+dim() { [[ -t 1 ]] && tput dim 2>/dev/null; }
+reset() { [[ -t 1 ]] && tput sgr0 2>/dev/null; }
+
+age_of() {
+  local f=$1 now t d
+  now=$(date +%s)
+  t=$(stat -c %Y "$f" 2>/dev/null) || { echo never; return; }
+  d=$((now - t))
+  if ((d < 60)); then echo "just now"
+  elif ((d < 3600)); then echo "$((d / 60))m ago"
+  elif ((d < 86400)); then echo "$((d / 3600))h ago"
+  else echo "$((d / 86400))d ago"; fi
+}
+
+# Alert counts for the last 7 days, oldest first, space separated.
+daily_counts() {
+  local now
+  now=$(date +%s)
+  if [[ ! -s $ALERT_LOG ]]; then
+    echo "0 0 0 0 0 0 0"
+    return
+  fi
+  awk -F'\t' -v now="$now" '
+    NF >= 8 {
+      d = int((now - $1) / 86400)
+      if (d >= 0 && d < 7) c[d]++
+    }
+    END { for (i = 6; i >= 0; i--) printf "%s%s", (i == 6 ? "" : " "), (c[i] + 0) }' "$ALERT_LOG"
+}
+
+spark() {
+  local -a glyphs=(· ▁ ▂ ▃ ▄ ▅ ▆ ▇ █)
+  local out="" v idx max=0
+  for v in $1; do ((v > max)) && max=$v; done
+  for v in $1; do
+    if ((v == 0)); then out+="${glyphs[0]}"; else
+      idx=$(((v * 8 + max - 1) / max))
+      ((idx < 1)) && idx=1
+      out+="${glyphs[$idx]}"
+    fi
+  done
+  printf '%s' "$out"
+}
+
+show_settings() {
+  local i key val
+  printf '%-22s %-8s %s\n' SETTING VALUE DESCRIPTION
+  for i in "${!SETTING_KEYS[@]}"; do
+    key=${SETTING_KEYS[$i]}
+    val=${!key}
+    printf '%-22s %-8s %s\n' "$key" "$val" "${SETTING_DESCS[$i]}"
+  done
+  printf '\nFile: %s\n' "$SETTINGS_FILE"
+  printf 'Change: omarchy-security settings set KEY VALUE\n'
+}
+
+setting_valid() {
+  case $1 in
+  NOTIFY_MIN_SEVERITY) [[ $2 =~ ^(info|warn|alert)$ ]] ;;
+  INTEL_ENABLED) [[ $2 =~ ^[01]$ ]] ;;
+  ALERT_WINDOW_HOURS | MAX_LOG_LINES | KEEP_ALERTS | SNOOZE_MINUTES) [[ $2 =~ ^[1-9][0-9]*$ ]] ;;
+  COOLDOWN_ALERT | COOLDOWN_OTHER) [[ $2 =~ ^[0-9]+$ ]] ;;
+  ABUSE_THRESHOLD) [[ $2 =~ ^[0-9]+$ ]] && (($2 <= 100)) ;;
+  *) return 1 ;;
+  esac
+}
+
+set_setting() {
+  local key=$1 val=$2
+  if ! setting_valid "$key" "$val"; then
+    echo "Unknown setting or bad value: ${key}=${val}" >&2
+    return 2
+  fi
+  if [[ -r $SETTINGS_FILE ]] && grep -qE "^${key}=" "$SETTINGS_FILE"; then
+    sed -i "s|^${key}=.*|${key}=${val}|" "$SETTINGS_FILE"
+  else
+    printf '%s=%s\n' "$key" "$val" >>"$SETTINGS_FILE"
+  fi
+  echo "${key} set to ${val}."
+  if systemctl --user is-active --quiet omarchy-security-watch.service; then
+    systemctl --user restart omarchy-security-watch.service &&
+      echo "Watcher restarted with the new setting."
+  fi
+}
+
+open_settings() {
+  if command -v omarchy-launch-editor >/dev/null 2>&1; then
+    omarchy-launch-editor "$SETTINGS_FILE"
+  else
+    "${EDITOR:-nano}" "$SETTINGS_FILE"
+  fi
+}
+
+show_help() {
+  cat <<'EOF' | sed "s/%1/${SNOOZE_MINUTES}/"
+Security watch for this machine: journal monitoring, file integrity,
+threat intel, ATT&CK mapping, fail2ban and UFW status.
+
+Usage: omarchy-security [command]
+
+Panels
+  panel                 open the bar security panel (SUPER + SHIFT + U)
+  menu                  interactive dashboard, all keys in one place
+  status [--json]       one-screen status
+  help                  this help
+  settings              show settings (also: set KEY VALUE, edit, path)
+
+Alerts
+  report                every recorded alert
+  export [file]         write all alerts as CSV
+  snooze [min|off]      pause notifications, keep recording (default %1)
+  clear                 forget recorded alerts
+  summary [--notify]    per-ATT&CK counts for the last 7 days
+
+Checks
+  scan                  replay this boot's journal through the rules
+  files                 file-integrity check (--baseline to reset)
+  intel                 refresh Spamhaus DROP and FireHOL now
+  ip <address>          threat-intel verdict for one address
+  bans                  fail2ban jail and banned addresses
+  firewall              UFW rules and state
+
+Service
+  toggle                start or stop the watcher
+  systemctl --user status omarchy-security-watch
+
+Dashboard keys
+  s scan  i intel  f files  b bans  w firewall  r report
+  c clear  e export  p pause  t toggle watcher  q quit
+
+Files
+  ~/.config/omarchy-security/rules.conf        rules and ATT&CK ids
+  ~/.config/omarchy-security/settings.conf     options
+  ~/.config/omarchy-security/integrity.paths   watched paths
+  ~/.config/omarchy-security/intel.conf        optional AbuseIPDB key
+  ~/.local/state/omarchy-security/alerts.tsv   alert history
+EOF
+}
+
+export_alerts() {
+  local out=${1:-"$HOME/security-alerts-$(date +%Y%m%d-%H%M).csv"} dir n
+  if [[ ! -s $ALERT_LOG ]]; then
+    echo "No alerts to export."
+    return 1
+  fi
+  dir=$(dirname "$out")
+  if [[ ! -d $dir ]]; then
+    echo "No such directory: $dir" >&2
+    return 2
+  fi
+  n=$(wc -l <"$ALERT_LOG")
+  {
+    printf '"time","rule","severity","attack","title","message","intel"\n'
+    awk -F'\t' 'NF >= 8 {
+      for (i = 2; i <= 8; i++) {
+        v = $i
+        gsub(/"/, "\"\"", v)
+        printf "%s\"%s\"", (i > 2 ? "," : ""), v
+      }
+      printf "\n"
+    }' "$ALERT_LOG"
+  } >"$out"
+  echo "Exported $n alerts to $out"
+}
+
+age_seconds() {
+  local f=$1 now t
+  now=$(date +%s)
+  t=$(stat -c %Y "$f" 2>/dev/null) || { echo 0; return; }
+  echo $((now - t))
+}
+
+gather() {
+  WATCHER_STATE=$(systemctl --user is-active "$SERVICE" 2>/dev/null || true)
+  [[ -n $WATCHER_STATE ]] || WATCHER_STATE=inactive
+  RULES=$("$WATCHER" --rules 2>/dev/null | tail -n +2 | wc -l)
+  FEEDS=0
+  [[ -s $INTEL_DIR/cidrs.tsv ]] && FEEDS=$(wc -l <"$INTEL_DIR/cidrs.tsv")
+  FILES=0
+  [[ -s $INTEGRITY_DIR/baseline.tsv ]] && FILES=$(wc -l <"$INTEGRITY_DIR/baseline.tsv")
+  FEED_AGE=$(age_seconds "$INTEL_DIR/cidrs.tsv")
+  CHECK_AGE=$(age_seconds "$LAST_CHECK")
+  FIREWALL_STATE=$(systemctl is-active ufw 2>/dev/null || true)
+  [[ -n $FIREWALL_STATE ]] || FIREWALL_STATE=inactive
+  F2B_STATE=$(systemctl is-active fail2ban 2>/dev/null || true)
+  [[ -n $F2B_STATE ]] || F2B_STATE=inactive
+  ABUSE_KEY=no
+  [[ -n ${ABUSEIPDB_API_KEY:-} ]] && ABUSE_KEY=yes
+  DAILY=$(daily_counts)
+  SNOOZED_UNTIL=0
+  if [[ -r $SNOOZE_FILE ]]; then
+    local until
+    read -r until 2>/dev/null <"$SNOOZE_FILE"
+    [[ $until =~ ^[0-9]+$ ]] || until=0
+    if (($(date +%s) >= until)); then
+      rm -f "$SNOOZE_FILE"
+    else
+      SNOOZED_UNTIL=$until
+    fi
+  fi
+  LEVEL=ok
+  ALERTS=0
+  if [[ -s $STATE_FILE ]] && jq -e . "$STATE_FILE" >/dev/null 2>&1; then
+    LEVEL=$(jq -r '.level // "ok"' "$STATE_FILE")
+    ALERTS=$(jq -r '.count // 0' "$STATE_FILE")
+  fi
+}
+
+status_json() {
+  local feeds_age_text check_age_text
+  feeds_age_text=$(age_of "$INTEL_DIR/cidrs.tsv")
+  check_age_text=$(age_of "$LAST_CHECK")
+  jq -n \
+    --arg level "$LEVEL" --argjson alerts "$ALERTS" \
+    --arg watcher "$WATCHER_STATE" --argjson rules "$RULES" \
+    --argjson feeds "$FEEDS" --arg feedsAge "$feeds_age_text" \
+    --argjson files "$FILES" --arg checkAge "$check_age_text" \
+    --arg firewall "$FIREWALL_STATE" --arg fail2ban "$F2B_STATE" \
+    --argjson snoozedUntil "$SNOOZED_UNTIL" --argjson abuseKey "$([[ $ABUSE_KEY == yes ]] && echo true || echo false)" \
+    --argjson daily "[${DAILY// /,}]" \
+    '{level: $level, alerts: $alerts, watcher: $watcher, rules: $rules,
+      feeds: $feeds, feedsAge: $feedsAge, files: $files, checkAge: $checkAge,
+      firewall: $firewall, fail2ban: $fail2ban,
+      snoozedUntil: $snoozedUntil, abuseKey: $abuseKey, daily: $daily}'
+}
+
+print_status() {
+  local mark title
+  case $LEVEL in
+  alert) mark="󰻌" ; title="attention needed" ;;
+  warn) mark="󰳈" ; title="worth a look" ;;
+  *) mark="󰳈" ; title="no alerts" ;;
+  esac
+
+  printf '%s %s  %s\n' "$mark" "$(bold)Security$(reset)" "$title"
+  printf '  %-16s %s\n' "Alerts (24h)" "$ALERTS"
+  printf '  %-16s %s\n' "Last 7 days" "$(spark "$DAILY")"
+  printf '  %-16s %s\n' "Watcher" "$WATCHER_STATE"
+  printf '  %-16s %s\n' "Rules" "$RULES active"
+  printf '  %-16s %s (%s, AbuseIPDB %s)\n' "Threat feeds" "$FEEDS networks" \
+    "$(age_of "$INTEL_DIR/cidrs.tsv")" "$([[ $ABUSE_KEY == yes ]] && echo on || echo off)"
+  printf '  %-16s %s files (%s)\n' "Integrity" "$FILES" "$(age_of "$LAST_CHECK")"
+  printf '  %-16s %s\n' "Firewall" "$FIREWALL_STATE"
+  printf '  %-16s %s\n' "fail2ban" "$F2B_STATE"
+  if ((SNOOZED_UNTIL > 0)); then
+    printf '  %-16s %s\n' "Notifications" "paused for $(((SNOOZED_UNTIL - $(date +%s) + 59) / 60))m"
+  fi
+
+  if [[ -s $ALERT_LOG ]]; then
+    printf '\n%s\n' "$(bold)Recent alerts$(reset)"
+    tail -n 5 "$ALERT_LOG" | awk -F'\t' '
+      { printf "  %s  %-8s %-10s %s\n", substr($2, 12, 5), $4, $5, $6 }'
+  fi
+}
+
+report() {
+  if [[ ! -s $ALERT_LOG ]]; then
+    echo "No alerts recorded."
+    return 0
+  fi
+  awk -F'\t' '
+    {
+      printf "%s  %-7s %-12s %s\n", $2, $4, $5, $6
+      if ($7 != "") printf "    %s\n", $7
+      if ($8 != "") printf "    threat intel: %s\n", $8
+    }' "$ALERT_LOG"
+}
+
+show_bans() {
+  local cmd=(fail2ban-client status sshd)
+  omarchy-shell -q omarchy.polkit expect "${cmd[*]}" "Show fail2ban bans" 2>/dev/null
+  pkexec "${cmd[@]}" 2>&1 || echo "Could not read fail2ban status (authorisation needed)."
+}
+
+show_firewall() {
+  local cmd=(ufw status numbered)
+  omarchy-shell -q omarchy.polkit expect "${cmd[*]}" "Show firewall rules" 2>/dev/null
+  pkexec "${cmd[@]}" 2>&1 || echo "Could not read firewall status (authorisation needed)."
+}
+
+toggle_snooze() {
+  if ((SNOOZED_UNTIL > 0)); then
+    rm -f "$SNOOZE_FILE"
+    echo "Security notifications resumed."
+  else
+    printf '%s\n' "$(( $(date +%s) + 3600 ))" >"$SNOOZE_FILE"
+    echo "Security notifications paused for 60m."
+  fi
+}
+
+cls() { [[ -t 1 ]] && clear 2>/dev/null; return 0; }
+
+toggle_watcher() {
+  if [[ $WATCHER_STATE == active ]]; then
+    systemctl --user stop "$SERVICE" && echo "Security watcher stopped."
+  else
+    systemctl --user start "$SERVICE" && echo "Security watcher started."
+  fi
+}
+
+wait_key() {
+  printf '\n%s' "$(dim)Press Return to continue$(reset)"
+  read -r _ || true
+}
+
+gather
+
+case ${1:-status} in
+help | --help | -h)
+  show_help
+  ;;
+settings)
+  case ${2:-show} in
+  show | "") show_settings ;;
+  set)
+    if [[ -z ${3:-} || -z ${4:-} ]]; then
+      echo "Usage: $0 settings set KEY VALUE" >&2
+      exit 2
+    fi
+    set_setting "$3" "$4"
+    ;;
+  edit) open_settings ;;
+  path) echo "$SETTINGS_FILE" ;;
+  *)
+    echo "Usage: $0 settings [show|set KEY VALUE|edit|path]" >&2
+    exit 2
+    ;;
+  esac
+  ;;
+status | --status)
+  if [[ ${2:-} == --json ]]; then status_json; else print_status; fi
+  ;;
+scan)
+  "$WATCHER" --scan 5000
+  ;;
+intel)
+  "$WATCHER" --refresh-intel
+  ;;
+files)
+  "$INTEGRITY"
+  ;;
+bans)
+  show_bans
+  ;;
+firewall)
+  show_firewall
+  ;;
+report)
+  report
+  ;;
+clear)
+  "$WATCHER" --clear
+  ;;
+toggle)
+  toggle_watcher
+  ;;
+snooze)
+  minutes=${2:-60}
+  if [[ $minutes == off || $minutes == 0 ]]; then
+    rm -f "$SNOOZE_FILE"
+    echo "Security notifications resumed."
+  elif [[ $minutes =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$(( $(date +%s) + minutes * 60 ))" >"$SNOOZE_FILE"
+    echo "Security notifications paused for ${minutes}m (alerts are still recorded)."
+  else
+    echo "Usage: $0 snooze [minutes|off]" >&2
+    exit 2
+  fi
+  ;;
+export)
+  export_alerts "${2:-}"
+  ;;
+summary)
+  now=$(date +%s)
+  cutoff=$((now - 7 * 86400))
+  total=0
+  [[ -s $ALERT_LOG ]] && total=$(awk -F'\t' -v c=$cutoff 'NF >= 8 && $1 + 0 >= c' "$ALERT_LOG" | wc -l)
+  printf 'Security summary: %s alerts in the last 7 days\n' "$total"
+  if ((total > 0)); then
+    awk -F'\t' -v c=$cutoff '
+      NF >= 8 && $1 + 0 >= c { count[$5 == "" ? "unmapped" : $5]++ }
+      END { for (t in count) printf "  %-12s %s\n", t, count[t] }' "$ALERT_LOG" | sort
+  fi
+  if [[ ${2:-} == --notify ]]; then
+    body=$(awk -F'\t' -v c=$cutoff '
+      NF >= 8 && $1 + 0 >= c { count[$5 == "" ? "unmapped" : $5]++ }
+      END { for (t in count) printf "ATT&CK %s: %s  ", t, count[t] }' "$ALERT_LOG")
+    [[ -n $body ]] || body="No alerts recorded"
+    omarchy-notification-send --app-name "Security Watch" -u low \
+      "Weekly security summary: ${total} alerts" "$body" >/dev/null 2>&1 || true
+  fi
+  ;;
+ip)
+  if [[ -z ${2:-} ]]; then echo "Usage: $0 ip <address>" >&2; exit 2; fi
+  "$WATCHER" --intel-ip "$2"
+  ;;
+controls|control)
+  exec "$HOME/.local/bin/pranto-security-menu"
+  ;;
+warroom)
+  exec "$HOME/.local/bin/draxor" warroom
+  ;;
+aegis)
+  exec "$HOME/.local/bin/draxor" aegis
+  ;;
+panel-ack)
+  # The widget has seen the request; drop it before it can open twice.
+  if [[ -s $STATE_FILE ]] && jq -e . "$STATE_FILE" >/dev/null 2>&1; then
+    jq 'del(.panelRequest)' "$STATE_FILE" >"$STATE_FILE.tmp.$$" &&
+      mv "$STATE_FILE.tmp.$$" "$STATE_FILE"
+  fi
+  ;;
+panel)
+  mkdir -p "$STATE_DIR"
+  # The bar widget follows state.json; the watcher drops this extra field on
+  # its next write, which consumes the request.
+  if [[ -s $STATE_FILE ]] && jq -e . "$STATE_FILE" >/dev/null 2>&1; then
+    jq --arg stamp "$(date +%s%N)" '. + {panelRequest: $stamp}' "$STATE_FILE" \
+      >"$STATE_FILE.tmp.$$" && mv "$STATE_FILE.tmp.$$" "$STATE_FILE"
+  else
+    printf '{"level":"ok","count":0,"items":[],"panelRequest":"%s"}\n' "$(date +%s%N)" \
+      >"$STATE_FILE"
+  fi
+  ;;
+menu | tui)
+  # Interactive: the whole system reachable with one hand on the keyboard.
+  while :; do
+    cls
+    gather
+    print_status
+    printf '\n  %s\n' "$(dim)s scan · i intel · f files · b bans · w firewall · r report · c clear · e export · p pause · o options · ? help · t toggle$(reset)"
+    printf '  %s\n' "$(dim)k controls (firewall/USBGuard/integrity) · 1 WARROOM · 2 AEGIS · q quit$(reset)"
+    printf '> '
+    read -r key || break
+    case $key in
+s) cls; "$WATCHER" --scan 5000; wait_key ;;
+i) cls; "$WATCHER" --refresh-intel; wait_key ;;
+f) cls; "$INTEGRITY"; wait_key ;;
+b) cls; show_bans; wait_key ;;
+w) cls; show_firewall; wait_key ;;
+r) cls; report; wait_key ;;
+c) cls; "$WATCHER" --clear; wait_key ;;
+e) cls; export_alerts; wait_key ;;
+p) cls; toggle_snooze; wait_key ;;
+t) cls; toggle_watcher; wait_key ;;
+    o) cls; show_settings; wait_key ;;
+    k) cls; "$HOME/.local/bin/pranto-security-menu" ;;
+    1) cls; "$HOME/.local/bin/draxor" warroom; wait_key ;;
+    2) cls; "$HOME/.local/bin/draxor" aegis; wait_key ;;
+    \?) cls; show_help; wait_key ;;
+    q | "") break ;;
+    esac
+  done
+  ;;
+*)
+  printf 'Usage: %s [status|scan|intel|files|bans|firewall|report|export|clear|toggle|snooze|summary|ip|panel|menu|settings|controls|warroom|aegis|help]\n' "$0" >&2
+  exit 2
+  ;;
+esac

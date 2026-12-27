@@ -1,0 +1,9 @@
+[Unit]
+Description=Send the weekly security summary
+Documentation=file:%h/.local/bin/omarchy-security
+After=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/omarchy-security summary --notify
+Nice=10

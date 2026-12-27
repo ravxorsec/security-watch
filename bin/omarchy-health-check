@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Weekly host health check. Runs as the desktop user (no root needed);
+# SMART is included when smartctl can read the disk, skipped otherwise.
+set -uo pipefail
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-health"
+REPORT="$STATE_DIR/report.log"
+mkdir -p "$STATE_DIR"
+
+BLOCK=$(mktemp "$STATE_DIR/.block.XXXXXX")
+trap 'rm -f "$BLOCK"' EXIT
+issues=0
+line() { printf '%s\n' "$*"; }
+warn() { issues=$((issues + 1)); line "  ISSUE: $*"; }
+
+{
+  line "===== $(date -Is) ====="
+
+  line "--- units ---"
+  failed_sys=$(systemctl --failed --no-legend --plain 2>/dev/null | wc -l)
+  failed_usr=$(systemctl --user --failed --no-legend --plain 2>/dev/null | wc -l)
+  line "  failed system units: $failed_sys"
+  line "  failed user units:   $failed_usr"
+  (( failed_sys == 0 )) || warn "system units failed: $(systemctl --failed --no-legend --plain | awk '{print $1}' | paste -sd, -)"
+  (( failed_usr == 0 )) || warn "user units failed: $(systemctl --user --failed --no-legend --plain | awk '{print $1}' | paste -sd, -)"
+
+  line "--- storage ---"
+  while read -r pct mount; do
+    line "  $mount ${pct}% used"
+    (( pct >= 90 )) && warn "$mount is ${pct}% full"
+  done < <(df -P -x tmpfs -x devtmpfs -x efivarfs 2>/dev/null |
+           awk 'NR>1 {gsub("%","",$5); print $5, $6}' | sort -u)
+
+  if command -v btrfs >/dev/null && [ "$(stat -f -c %T / 2>/dev/null)" = btrfs ]; then
+    errs=$(btrfs device stats / 2>/dev/null | awk '$NF+0 != 0' | wc -l)
+    line "  btrfs devices with errors: $errs"
+    (( errs == 0 )) || warn "btrfs device errors reported"
+  fi
+
+  line "--- memory ---"
+  line "  $(free -h | awk '/^Mem:/ {print "used "$3" of "$2", available "$7}')"
+
+  line "--- SMART ---"
+  sm() { smartctl -H "$1" 2>/dev/null || sudo -n smartctl -H "$1" 2>/dev/null; }
+  if command -v smartctl >/dev/null 2>&1; then
+    for d in /dev/sda /dev/sdb; do
+      [ -b "$d" ] || continue
+      res=$(sm "$d" | awk -F': ' '/overall-health/ {print $2}')
+      if [ -z "$res" ]; then
+        line "  $d: unavailable (smartctl needs root)"
+        continue
+      fi
+      line "  $d: $res"
+      [ "$res" = "PASSED" ] || warn "$d SMART is not PASSED"
+    done
+  else
+    line "  skipped (smartctl not installed)"
+  fi
+
+  line "--- updates ---"
+  if command -v checkupdates >/dev/null 2>&1; then
+    n=$(checkupdates 2>/dev/null | wc -l)
+    line "  pending package updates: $n"
+  else
+    line "  checkupdates not available"
+  fi
+
+  line "--- kernel ---"
+  t=$(cat /proc/sys/kernel/tainted 2>/dev/null || echo unknown)
+  line "  tainted: $t"
+  [ "$t" = "0" ] || warn "kernel is tainted ($t)"
+
+  line "--- hermes ---"
+  gw=$(systemctl --user is-active hermes-gateway.service 2>/dev/null)
+  line "  gateway: ${gw:-unknown}"
+  [ "$gw" = "active" ] || warn "hermes gateway is not active"
+
+  line "--- result ---"
+  if (( issues == 0 )); then
+    line "  OK: no issues found"
+  else
+    line "  $issues issue(s) found"
+  fi
+  line ""
+} > "$BLOCK" 2>&1
+
+cat "$BLOCK" >> "$REPORT"
+
+# Keep the report from growing without bound.
+tail -n 4000 "$REPORT" > "$REPORT.tmp" && mv "$REPORT.tmp" "$REPORT"
+
+# Surface this run's report on stdout so it lands in the journal too.
+cat "$BLOCK"
+
+# A health report is information, not a service failure: never leave a failed
+# unit behind, or the next run reports this job as the problem.
+exit 0

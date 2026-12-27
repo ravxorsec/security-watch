@@ -1,0 +1,537 @@
+#!/usr/bin/env bash
+# omarchy-security-watch - follow the journal, record suspicious activity, and
+# raise a desktop notification so it shows on the bar and in notifications.
+#
+# Runs as the user (no root needed: the journal is read through journal access)
+# from omarchy-security-watch.service, so it starts with the desktop session.
+#
+# Rules come from ~/.config/omarchy-security/rules.conf (tab separated:
+# id, severity, ATT&CK technique, title, extended regex). Each rule names the
+# MITRE ATT&CK technique it detects. Source IPs in an alert are checked against
+# the local threat feeds in ~/.local/state/omarchy-security/intel and, when an
+# AbuseIPDB key is configured, against AbuseIPDB.
+#
+# State lives in ${XDG_STATE_HOME:-~/.local/state}/omarchy-security:
+#   state.json   snapshot the bar widget reads
+#   alerts.tsv   epoch, time, rule, severity, attack, title, message, intel
+#
+# Options:
+#   --status          print the current state.json
+#   --clear           delete every recorded alert
+#   --scan [n]        replay the last n journal lines of this boot (default
+#                     5000) through the rules, printing matches
+#   --refresh-intel   download the local threat feeds now
+#   --rules           print the rules in use
+#   --alert RULE SEVERITY ATTACK TITLE MESSAGE
+#                     record and announce an alert from another check
+set -uo pipefail
+# State files can quote command lines; keep them private to the user.
+umask 077
+# Log messages vary in case ("Failed password", "FAILED to authenticate").
+shopt -s nocasematch
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy-security"
+RULES_FILE="$CONFIG_DIR/rules.conf"
+INTEL_CONF="$CONFIG_DIR/intel.conf"
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-security"
+STATE_FILE="$STATE_DIR/state.json"
+ALERT_LOG="$STATE_DIR/alerts.tsv"
+LOCK_FILE="$STATE_DIR/watch.lock"
+COOLDOWN_DIR="$STATE_DIR/cooldown"
+INTEL_DIR="$STATE_DIR/intel"
+SNOOZE_FILE="$STATE_DIR/snooze-until"
+
+# Defaults; ~/.config/omarchy-security/settings.conf overrides them.
+SETTINGS_FILE="$CONFIG_DIR/settings.conf"
+MAX_LOG_LINES=500
+KEEP_ALERTS=20
+ALERT_WINDOW_HOURS=24
+ALERT_WINDOW=86400
+COOLDOWN_ALERT=45
+COOLDOWN_OTHER=300
+SNOOZE_MINUTES=60
+ABUSE_THRESHOLD=50
+NOTIFY_MIN_SEVERITY=info
+INTEL_ENABLED=1
+
+DRY_RUN=0
+
+mkdir -p "$STATE_DIR" "$COOLDOWN_DIR" || exit 1
+
+# Settings are validated here so a typo cannot turn a value into nonsense.
+load_settings() {
+  # shellcheck disable=SC1090
+  [[ -r $SETTINGS_FILE ]] && . "$SETTINGS_FILE"
+  [[ $MAX_LOG_LINES =~ ^[1-9][0-9]*$ ]] || MAX_LOG_LINES=500
+  [[ $KEEP_ALERTS =~ ^[1-9][0-9]*$ ]] || KEEP_ALERTS=20
+  [[ $ALERT_WINDOW_HOURS =~ ^[1-9][0-9]*$ ]] || ALERT_WINDOW_HOURS=24
+  ALERT_WINDOW=$((ALERT_WINDOW_HOURS * 3600))
+  [[ $COOLDOWN_ALERT =~ ^[0-9]+$ ]] || COOLDOWN_ALERT=45
+  [[ $COOLDOWN_OTHER =~ ^[0-9]+$ ]] || COOLDOWN_OTHER=300
+  [[ $SNOOZE_MINUTES =~ ^[1-9][0-9]*$ ]] || SNOOZE_MINUTES=60
+  [[ $ABUSE_THRESHOLD =~ ^[0-9]+$ ]] || ABUSE_THRESHOLD=50
+  [[ $NOTIFY_MIN_SEVERITY =~ ^(info|warn|alert)$ ]] || NOTIFY_MIN_SEVERITY=info
+  [[ $INTEL_ENABLED =~ ^[01]$ ]] || INTEL_ENABLED=1
+}
+load_settings
+
+RULE_IDS=()
+RULE_SEV=()
+RULE_ATTACK=()
+RULE_TITLE=()
+RULE_PAT=()
+
+add_rule() {
+  RULE_IDS+=("$1")
+  RULE_SEV+=("$2")
+  RULE_ATTACK+=("$3")
+  RULE_TITLE+=("$4")
+  RULE_PAT+=("$5")
+}
+
+add_default_rules() {
+  # Authentication failures: sshd, login, sddm, su.
+  add_rule auth-fail alert T1110 \
+    'Failed login attempt' \
+    'failed password|invalid user .* from|authentication failure; logname=|too many authentication failures'
+
+  # A password prompt that was answered wrongly or abandoned (PAM).
+  add_rule auth-prompt-fail warn T1110 \
+    'Failed password prompt' \
+    'pam_unix\([^)]*\): (authentication failure|auth could not identify password)'
+
+  # Refused privilege escalation.
+  add_rule sudo-deny warn T1548.003 \
+    'Sudo request denied' \
+    'sudo:.*(not in sudoers|incorrect password|is not allowed to run sudo|command not allowed|no valid sudoers)'
+
+  add_rule polkit-deny warn T1548 \
+    'Privilege prompt denied' \
+    'polkitd.*(failed to authenticate|not authorized|not permitted)'
+
+  # Inbound connections the firewall dropped (port scans and probes).
+  add_rule firewall-block info T1595 \
+    'Blocked inbound connection' \
+    '\[UFW BLOCK\]'
+
+  # Accounts and groups added, removed, or changed.
+  add_rule account-change alert T1136 \
+    'User account changed' \
+    '(useradd|userdel|usermod|groupadd|groupdel|gpasswd|chpasswd|chfn|chsh)\['
+
+  # The kernel refusing an access (AppArmor/SELinux) is a strong signal.
+  add_rule mac-deny alert T1068 \
+    'Kernel denied an access' \
+    'apparmor="denied"|type=avc|avc: *denied'
+
+  # Ways something stays running or gets back in.
+  add_rule persistence alert T1053.003 \
+    'Persistence mechanism changed' \
+    'crontab\[[0-9]+\]: \([^)]*\) (REPLACE|CREATE|DELETE|INSTALL|BEGIN EDIT)|ld\.so\.preload'
+
+  # The journal itself being vacuumed or found corrupt hides tracks.
+  add_rule journal-tamper alert T1070.002 \
+    'Journal history changed' \
+    'journalctl.*--vacuum|deleted archived journal|journal.*corrupt'
+
+  # Kernel modules that failed verification or taint the kernel.
+  add_rule kernel-tamper warn T1014 \
+    'Kernel module warning' \
+    'module verification failed|taints kernel|unsigned module|out-of-tree module'
+
+  # Package database, signatures or installed files failing verification.
+  add_rule package-integrity alert T1553 \
+    'Package verification failed' \
+    'pacman.*(corrupted|invalid or corrupted)|gpg:.*bad signature|error: .*signature.*invalid|database file for .* does not exist'
+
+  # Shell one-liners commonly used to open a reverse shell.
+  add_rule shell-payload alert T1059.004 \
+    'Reverse-shell pattern' \
+    '/dev/tcp/|bash -i|nc -e |ncat -e |socat .*exec'
+}
+
+load_rules() {
+  if [[ -r $RULES_FILE ]]; then
+    local id sev attack title pat
+    while IFS=$'\t' read -r id sev attack title pat; do
+      [[ -z $id || $id == \#* ]] && continue
+      [[ $id =~ ^[A-Za-z0-9_-]+$ ]] || continue
+      [[ $sev =~ ^(alert|warn|info)$ ]] || continue
+      [[ -n $pat ]] || continue
+      add_rule "$id" "$sev" "${attack:-}" "${title:-$id}" "$pat"
+    done <"$RULES_FILE"
+  fi
+  if ((${#RULE_IDS[@]} == 0)); then
+    add_default_rules
+  fi
+}
+
+load_rules
+# shellcheck disable=SC1090
+[[ -r $INTEL_CONF ]] && . "$INTEL_CONF"
+# Keys saved once for the unified DRAXOR intel engine are shared here too.
+# shellcheck disable=SC1090
+[[ -r "$HOME/.config/pranto-arsenal/api.env" ]] && . "$HOME/.config/pranto-arsenal/api.env"
+
+# Strip control characters, tabs, quotes and backslashes so a log line cannot
+# break the TSV/JSON state files, then bound the length.
+sanitize() {
+  LC_ALL=C tr -d '\000-\010\013-\037\177' |
+    tr '\t' ' ' |
+    tr -d '"\\' |
+    cut -c1-400
+}
+
+public_ip() {
+  local ip=$1 a b c d
+  IFS=. read -r a b c d <<<"$ip"
+  [[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ && $c =~ ^[0-9]+$ && $d =~ ^[0-9]+$ ]] || return 1
+  ((a == 0 || a == 10 || a == 127 || a >= 224)) && return 1
+  ((a == 192 && b == 168)) && return 1
+  ((a == 172 && b >= 16 && b <= 31)) && return 1
+  ((a == 169 && b == 254)) && return 1
+  ((a == 100 && b >= 64 && b <= 127)) && return 1
+  # RFC 5737 documentation ranges show up in test alerts and are not real.
+  ((a == 192 && b == 0 && c == 2)) && return 1
+  ((a == 198 && b == 51 && c == 100)) && return 1
+  ((a == 203 && b == 0 && c == 113)) && return 1
+  return 0
+}
+
+extract_ip() {
+  local ip
+  # Check every address in the line: a dropped packet can list the private
+  # destination before the public source.
+  while IFS= read -r ip; do
+    [[ -n $ip ]] || continue
+    if public_ip "$ip"; then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done < <(grep -oE '([0-9]{1,3}\.){3}[0-9]{1,3}' <<<"$1")
+  return 1
+}
+
+# Match an address against the downloaded CIDR feeds (Spamhaus DROP, FireHOL).
+intel_feed_match() {
+  local ip=$1 entry
+  [[ -s $INTEL_DIR/cidrs.tsv ]] || return 0
+  entry=$(awk -F'\t' -v ip="$ip" '
+    function toint(s,   a) { split(s, a, "."); return a[1] * 16777216 + a[2] * 65536 + a[3] * 256 + a[4] }
+    BEGIN { ipn = toint(ip) }
+    {
+      split($1, p, "/")
+      bits = (p[2] == "" ? 32 : p[2] + 0)
+      if (bits < 0 || bits > 32) next
+      block = 2 ^ (32 - bits)
+      if (int(ipn / block) == int(toint(p[1]) / block)) { print $2; exit }
+    }' "$INTEL_DIR/cidrs.tsv" 2>/dev/null)
+  printf '%s' "$entry"
+}
+
+# AbuseIPDB check, cached for a day. Needs ABUSEIPDB_API_KEY in intel.conf.
+abuse_match() {
+  local ip=$1 key=${ABUSEIPDB_API_KEY:-} now cached score reports json
+  local url=${OMARCHY_SECURITY_ABUSE_URL:-https://api.abuseipdb.com/api/v2/check}
+  [[ -n $key ]] || return 0
+  mkdir -p "$INTEL_DIR"
+  now=$(date +%s)
+  cached=$(awk -F'\t' -v ip="$ip" -v now="$now" \
+    '$1 == ip && now - $2 < 86400 { print $3 "\t" $4; exit }' "$INTEL_DIR/abuse.tsv" 2>/dev/null)
+
+  if [[ -z $cached ]]; then
+    json=$(curl -fsS --max-time 8 -H "Key: $key" -H "Accept: application/json" \
+      "${url}?ipAddress=${ip}&maxAgeInDays=90" 2>/dev/null) || return 0
+    score=$(jq -r '.data.abuseConfidenceScore // empty' <<<"$json" 2>/dev/null)
+    reports=$(jq -r '.data.totalReports // 0' <<<"$json" 2>/dev/null)
+    [[ $score =~ ^[0-9]+$ ]] || return 0
+    printf '%s\t%s\t%s\t%s\n' "$ip" "$now" "$score" "$reports" >>"$INTEL_DIR/abuse.tsv"
+    cached="$score"$'\t'"$reports"
+  fi
+
+  score=${cached%%$'\t'*}
+  reports=${cached#*$'\t'}
+  ((score >= ABUSE_THRESHOLD)) || return 0
+  printf 'AbuseIPDB %s%% (%s reports)' "$score" "$reports"
+}
+
+# All threat-intel findings for a log line, as one sentence-ready string.
+intel_for_line() {
+  local line=$1 ip findings="" local_hit abuse_hit
+  ((INTEL_ENABLED)) || return 0
+  ip=$(extract_ip "$line") || return 0
+  local_hit=$(intel_feed_match "$ip")
+  abuse_hit=$(abuse_match "$ip")
+
+  [[ -n $local_hit ]] && findings="$ip in $local_hit"
+  [[ -n $abuse_hit ]] && findings="${findings:+$findings; }$ip: $abuse_hit"
+  printf '%s' "$findings"
+}
+
+refresh_intel() {
+  local firehol="$INTEL_DIR/firehol_level1.netset" spamhaus="$INTEL_DIR/spamhaus_drop.txt"
+  mkdir -p "$INTEL_DIR"
+  fetch() {
+    curl -fsSL --max-time 60 --max-filesize 20000000 -o "$2.tmp" "$1" 2>/dev/null &&
+      mv "$2.tmp" "$2"
+  }
+
+  fetch https://iplists.firehol.org/files/firehol_level1.netset "$firehol"
+  fetch https://www.spamhaus.org/drop/drop.txt "$spamhaus"
+
+  {
+    [[ -s $firehol ]] && awk '
+      /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?$/ { print $1 "\tFireHOL level1" }' "$firehol"
+    [[ -s $spamhaus ]] && awk '
+      /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(\/[0-9]+)?[[:space:]]*;/ {
+        split($0, f, ";"); cidr = f[1]; gsub(/[[:space:]]/, "", cidr)
+        label = f[2]; gsub(/^[[:space:]]+|[[:space:]]+$/, "", label)
+        print cidr "\tSpamhaus DROP " label
+      }' "$spamhaus"
+  } | head -n 200000 >"$INTEL_DIR/cidrs.tsv.tmp" &&
+    mv "$INTEL_DIR/cidrs.tsv.tmp" "$INTEL_DIR/cidrs.tsv"
+
+  local n=0
+  [[ -s $INTEL_DIR/cidrs.tsv ]] && n=$(wc -l <"$INTEL_DIR/cidrs.tsv")
+  echo "Threat feeds: ${n} networks (FireHOL level1, Spamhaus DROP)."
+}
+
+cooldown_ok() {
+  local rule=$1 cooldown=$2 now last=0 f="$COOLDOWN_DIR/$1"
+  [[ -r $f ]] && read -r last 2>/dev/null <"$f"
+  now=$(date +%s)
+  ((now - ${last:-0} >= cooldown)) || return 1
+  printf '%s\n' "$now" >"$f"
+  return 0
+}
+
+# Alerts keep being recorded while snoozed; only the interruption stops.
+snoozed() {
+  local until
+  [[ -r $SNOOZE_FILE ]] || return 1
+  read -r until 2>/dev/null <"$SNOOZE_FILE" || return 1
+  if [[ ! $until =~ ^[0-9]+$ ]] || (($(date +%s) >= until)); then
+    rm -f "$SNOOZE_FILE"
+    return 1
+  fi
+  return 0
+}
+
+severity_rank() {
+  case $1 in
+  alert) echo 3 ;;
+  warn) echo 2 ;;
+  *) echo 1 ;;
+  esac
+}
+
+notify_alert() {
+  local severity=$1 title=$2 message=$3 attack=$4 intel=$5 urgency body
+  snoozed && return 0
+  if (($(severity_rank "$severity") < $(severity_rank "$NOTIFY_MIN_SEVERITY"))); then
+    return 0
+  fi
+  case $severity in
+  alert) urgency=critical ;;
+  warn) urgency=normal ;;
+  *) urgency=low ;;
+  esac
+  body=$message
+  [[ -n $attack ]] && body+=$'\n'"ATT&CK: $attack"
+  [[ -n $intel ]] && body+=$'\n'"Threat intel: $intel"
+
+  command -v omarchy-notification-send >/dev/null 2>&1 || return 0
+  [[ -n ${DBUS_SESSION_BUS_ADDRESS:-} ]] || return 0
+  omarchy-notification-send --app-name "Security Watch" -u "$urgency" \
+    "$title" "$body" >/dev/null 2>&1 || true
+}
+
+write_state() {
+  local now cutoff items count level
+  now=$(date +%s)
+  cutoff=$((now - ALERT_WINDOW))
+
+  items='[]'
+  count=0
+  level=ok
+
+  if [[ -s $ALERT_LOG ]]; then
+    items=$(awk -F'\t' -v c="$cutoff" 'NF >= 8 && $1 + 0 >= c' "$ALERT_LOG" |
+      tail -n "$KEEP_ALERTS" |
+      jq -R -s -c '
+        split("\n") | map(select(length > 0) | split("\t") |
+        {epoch: (.[0] | tonumber), time: .[1], rule: .[2], severity: .[3],
+         attack: .[4], title: .[5], message: .[6], intel: .[7]}) | reverse' 2>/dev/null)
+
+    count=$(awk -F'\t' -v c="$cutoff" 'NF >= 8 && $1 + 0 >= c' "$ALERT_LOG" | wc -l)
+    level=$(awk -F'\t' -v c="$cutoff" '
+      NF >= 8 && $1 + 0 >= c { if ($4 == "alert") a = 1; else if ($4 == "warn") w = 1 }
+      END { if (a) print "alert"; else if (w) print "warn"; else print "ok" }' "$ALERT_LOG")
+  fi
+
+  [[ -n $items ]] || items='[]'
+  [[ -n $count ]] || count=0
+  [[ -n $level ]] || level=ok
+
+  # A unique temporary keeps a concurrent --alert from clobbering this write.
+  jq -n --argjson items "$items" --argjson count "$count" \
+    --arg level "$level" --arg updated "$(date -Is)" \
+    '{level: $level, count: $count, updated: $updated, items: $items}' \
+    >"$STATE_FILE.tmp.$$" 2>/dev/null &&
+    mv "$STATE_FILE.tmp.$$" "$STATE_FILE"
+}
+
+record_alert() {
+  local rule=$1 severity=$2 attack=$3 title=$4 message=$5 intel=$6 now iso
+  now=$(date +%s)
+  iso=$(date -Is)
+
+  if ((DRY_RUN)); then
+    printf '%s\t%s\t%s\t%s\t%s\n' "$severity" "$rule" "$attack" "$title" "$message"
+    return 0
+  fi
+
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$now" "$iso" "$rule" "$severity" "$attack" "$title" "$message" "$intel" >>"$ALERT_LOG"
+
+  if (($(wc -l <"$ALERT_LOG") > MAX_LOG_LINES)); then
+    tail -n "$MAX_LOG_LINES" "$ALERT_LOG" >"$ALERT_LOG.tmp.$$" &&
+      mv "$ALERT_LOG.tmp.$$" "$ALERT_LOG"
+  fi
+
+  write_state
+  notify_alert "$severity" "$title" "$message" "$attack" "$intel"
+}
+
+handle_line() {
+  local line=$1 i rule severity attack title cooldown intel
+  for i in "${!RULE_IDS[@]}"; do
+    [[ $line =~ ${RULE_PAT[$i]} ]] || continue
+
+    rule=${RULE_IDS[$i]}
+    severity=${RULE_SEV[$i]}
+    attack=${RULE_ATTACK[$i]}
+    title=${RULE_TITLE[$i]}
+
+    # A blocked packet answering something this machine sent (TCP ACK) is a
+    # firewall artefact, not an intrusion attempt. Neither is the local
+    # network's multicast chatter (mDNS, IGMP), which never leaves the LAN.
+    if [[ $rule == firewall-block ]]; then
+      [[ $line == *ACK* ]] && return 0
+      [[ $line == *"DST=224.0.0."* || $line == *"DST=239."* || $line == *"PROTO=2 "* ]] && return 0
+    fi
+
+    cooldown=$COOLDOWN_OTHER
+    [[ $severity == alert ]] && cooldown=$COOLDOWN_ALERT
+    # --scan replays history and must neither be suppressed by nor disturb the
+    # live cooldowns.
+    ((DRY_RUN)) || cooldown_ok "$rule" "$cooldown" || return 0
+
+    intel=$(intel_for_line "$line")
+    # A known-bad source makes even a dropped probe worth an alert.
+    [[ -n $intel && $severity == info ]] && severity=warn
+    [[ -n $intel && $severity == warn ]] && severity=alert
+
+    record_alert "$rule" "$severity" "$attack" "$title" \
+      "$(printf '%s' "$line" | sanitize)" "$intel"
+    return 0
+  done
+}
+
+scan_journal() {
+  local lines=${1:-5000}
+  DRY_RUN=1
+  journalctl -b --no-pager -q -o short-iso -n "$lines" 2>/dev/null |
+    while IFS= read -r line; do
+      handle_line "$line"
+    done
+}
+
+stream_journal() {
+  local tidier follow
+  # journalctl block-buffers when its output is a pipe, which would hold lines
+  # back until its buffer fills; line buffering delivers each entry at once.
+  follow=(journalctl --follow --quiet -n 0 -o short-iso)
+  command -v stdbuf >/dev/null 2>&1 && follow=(stdbuf -oL "${follow[@]}")
+
+  (while sleep 60; do write_state; done) &
+  tidier=$!
+  # Stopping the service must stop the script: the TERM trap cleans up and
+  # then exits, or the journal follower would keep the unit alive.
+  trap 'kill "$tidier" 2>/dev/null' EXIT
+  trap 'kill "$tidier" 2>/dev/null; exit 0' INT TERM
+
+  while :; do
+    "${follow[@]}" 2>/dev/null |
+      while IFS= read -r line; do
+        handle_line "$line"
+      done
+    # journalctl only returns when the journal is rotated under it or the
+    # service is stopping; give it a moment before re-attaching.
+    sleep 5
+  done
+}
+
+case ${1:-} in
+--status)
+  [[ -s $STATE_FILE ]] && cat "$STATE_FILE" || echo '{"level":"ok","count":0,"items":[]}'
+  ;;
+--clear)
+  : >"$ALERT_LOG"
+  rm -f "$COOLDOWN_DIR"/*
+  write_state
+  echo "Cleared security alerts."
+  ;;
+--scan)
+  scan_journal "${2:-5000}"
+  ;;
+--refresh-intel)
+  refresh_intel
+  ;;
+--intel-ip)
+  ip=${2:-}
+  public_ip "$ip" || {
+    echo "Not a public IPv4 address: ${ip:-none}" >&2
+    exit 2
+  }
+  verdict=$(intel_for_line "$ip")
+  printf '%s\n' "${verdict:-$ip: no match in threat feeds}"
+  ;;
+--rules)
+  printf '%-20s %-6s %-10s %s\n' ID SEVERITY ATTACK TITLE
+  for i in "${!RULE_IDS[@]}"; do
+    printf '%-20s %-6s %-10s %s\n' "${RULE_IDS[$i]}" "${RULE_SEV[$i]}" \
+      "${RULE_ATTACK[$i]}" "${RULE_TITLE[$i]}"
+  done
+  ;;
+--alert)
+  rule=${2:-}; severity=${3:-warn}; attack=${4:-}; title=${5:-Security alert}
+  shift 5 2>/dev/null || shift $#
+  message="$*"
+  [[ $rule =~ ^[A-Za-z0-9_-]+$ ]] || {
+    echo "usage: $0 --alert RULE SEVERITY ATTACK TITLE MESSAGE" >&2
+    exit 2
+  }
+  [[ $severity =~ ^(alert|warn|info)$ ]] || severity=warn
+  # No cooldown here: every call is a distinct finding from another check.
+  intel=""
+  [[ -n $message ]] && intel=$(intel_for_line "$message")
+  # A known-bad source makes even a dropped probe worth an alert.
+  [[ -n $intel && $severity == info ]] && severity=warn
+  [[ -n $intel && $severity == warn ]] && severity=alert
+  record_alert "$rule" "$severity" "$attack" "$title" "$(printf '%s' "$message" | sanitize)" "$intel"
+  ;;
+--help | -h)
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+  ;;
+*)
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    echo "omarchy-security-watch is already running." >&2
+    exit 0
+  fi
+  write_state
+  stream_journal
+  ;;
+esac
