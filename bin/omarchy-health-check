@@ -71,9 +71,13 @@ warn() { issues=$((issues + 1)); line "  ISSUE: $*"; }
   [ "$t" = "0" ] || warn "kernel is tainted ($t)"
 
   line "--- hermes ---"
-  gw=$(systemctl --user is-active hermes-gateway.service 2>/dev/null)
-  line "  gateway: ${gw:-unknown}"
-  [ "$gw" = "active" ] || warn "hermes gateway is not active"
+  if systemctl --user cat hermes-gateway.service >/dev/null 2>&1; then
+    gw=$(systemctl --user is-active hermes-gateway.service 2>/dev/null)
+    line "  gateway: ${gw:-unknown}"
+    [ "$gw" = "active" ] || warn "hermes gateway is not active"
+  else
+    line "  gateway: not installed (optional)"
+  fi
 
   line "--- result ---"
   if (( issues == 0 )); then
